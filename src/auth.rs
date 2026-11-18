@@ -229,6 +229,7 @@ pub async fn protected_resource_metadata(State(auth): State<Arc<Auth>>) -> Json<
         "resource": auth.config.resource,
         "authorization_servers": [auth.config.issuer],
         "bearer_methods_supported": ["header"],
+        "scopes_supported": ["offline_access"],
     }))
 }
 
