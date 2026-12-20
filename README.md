@@ -23,6 +23,15 @@ Both images are configured through environment variables.
 
 Get an Obsidian auth token by running `npx obsidian-headless login` once locally.
 
+### Authentication
+By default the server validates OAuth bearer tokens from `ISSUER_URL` and allows users by subject (`ALLOWED_SUBJECTS`).
+
+Behind [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/), Access authenticates users itself and forwards a signed assertion. Set:
+- `TOKEN_SOURCE=cloudflare-access`
+- `ISSUER_URL` to the team domain, such as `https://team.cloudflareaccess.com`
+- `AUDIENCE` to the Access application's audience tag
+- `ALLOWED_EMAILS` in place of `ALLOWED_SUBJECTS`
+
 ## Development
 ```sh
 direnv allow  # Install tools with Nix

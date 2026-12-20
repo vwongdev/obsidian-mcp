@@ -3,7 +3,7 @@ use std::{collections::HashSet, env, net::SocketAddr, path::PathBuf};
 use anyhow::{Context, Result, bail};
 use axum::http::Uri;
 
-use crate::auth::AuthConfig;
+use crate::auth::{AuthConfig, TokenSource};
 
 pub struct Config {
     pub listen_addr: SocketAddr,
@@ -24,14 +24,23 @@ impl Config {
         if public_url.authority().is_none() {
             bail!("PUBLIC_URL must include a host");
         }
-        let allowed_subjects: HashSet<String> = required("ALLOWED_SUBJECTS")?
+        let source = match env::var("TOKEN_SOURCE").as_deref() {
+            Err(_) | Ok("bearer") => TokenSource::Bearer,
+            Ok("cloudflare-access") => TokenSource::CloudflareAccess,
+            Ok(other) => bail!("TOKEN_SOURCE must be bearer or cloudflare-access, not {other}"),
+        };
+        let users_var = match source {
+            TokenSource::Bearer => "ALLOWED_SUBJECTS",
+            TokenSource::CloudflareAccess => "ALLOWED_EMAILS",
+        };
+        let allowed_users: HashSet<String> = required(users_var)?
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect();
-        if allowed_subjects.is_empty() {
-            bail!("ALLOWED_SUBJECTS must list at least one subject");
+        if allowed_users.is_empty() {
+            bail!("{users_var} must list at least one user");
         }
         Ok(Self {
             listen_addr,
@@ -43,8 +52,9 @@ impl Config {
             auth: AuthConfig {
                 issuer: required("ISSUER_URL")?,
                 audience: required("AUDIENCE")?,
-                allowed_subjects,
+                allowed_users,
                 resource,
+                source,
             },
         })
     }

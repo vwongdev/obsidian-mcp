@@ -20,12 +20,22 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const ACCESS_ASSERTION_HEADER: &str = "cf-access-jwt-assertion";
 
 pub struct AuthConfig {
     pub issuer: String,
     pub audience: String,
-    pub allowed_subjects: HashSet<String>,
+    pub allowed_users: HashSet<String>,
     pub resource: String,
+    pub source: TokenSource,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum TokenSource {
+    /// OAuth bearer token in the Authorization header, with users identified by subject
+    Bearer,
+    /// Assertion Cloudflare Access forwards after authenticating the user, with users identified by email
+    CloudflareAccess,
 }
 
 pub struct Auth {
@@ -49,6 +59,7 @@ enum Rejection {
 #[derive(Deserialize)]
 struct Claims {
     sub: String,
+    email: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -132,10 +143,16 @@ impl Auth {
             .map_err(invalid)?
             .claims;
 
-        if !self.config.allowed_subjects.contains(&claims.sub) {
-            return Err(invalid(format!("subject {} is not allowed", claims.sub)));
+        let user = match self.config.source {
+            TokenSource::Bearer => claims.sub,
+            TokenSource::CloudflareAccess => {
+                claims.email.ok_or_else(|| invalid("token has no email"))?
+            }
+        };
+        if !self.config.allowed_users.contains(&user) {
+            return Err(invalid(format!("user {user} is not allowed")));
         }
-        Ok(claims.sub)
+        Ok(user)
     }
 
     /// Refetches the JWKS on an unknown key ID to pick up key rotation, at most once per interval.
@@ -173,15 +190,21 @@ impl Auth {
     }
 
     fn reject(&self, rejection: Rejection) -> Response {
+        let mut response = StatusCode::UNAUTHORIZED.into_response();
+        if let Rejection::Invalid(reason) = &rejection {
+            tracing::warn!("rejected token: {reason}");
+        }
+        // Behind Access, clients follow Access's own challenge rather than this server's
+        if self.config.source == TokenSource::CloudflareAccess {
+            return response;
+        }
         let mut challenge = format!(
             "Bearer resource_metadata=\"{}\"",
             self.resource_metadata_url()
         );
-        if let Rejection::Invalid(reason) = &rejection {
-            tracing::warn!("rejected bearer token: {reason}");
+        if let Rejection::Invalid(_) = rejection {
             challenge.push_str(", error=\"invalid_token\"");
         }
-        let mut response = StatusCode::UNAUTHORIZED.into_response();
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
             HeaderValue::from_str(&challenge).expect("challenge is a valid header"),
@@ -209,11 +232,16 @@ pub async fn require_token(
     request: Request,
     next: Next,
 ) -> Response {
-    let token = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
+    let headers = request.headers();
+    let token = match auth.config.source {
+        TokenSource::Bearer => headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer ")),
+        TokenSource::CloudflareAccess => headers
+            .get(ACCESS_ASSERTION_HEADER)
+            .and_then(|value| value.to_str().ok()),
+    };
     let Some(token) = token else {
         return auth.reject(Rejection::Missing);
     };
@@ -246,18 +274,31 @@ mod tests {
     const ISSUER: &str = "https://issuer.example/";
     const AUDIENCE: &str = "https://mcp.example";
     const SUBJECT: &str = "google-oauth2|123";
+    const EMAIL: &str = "user@example.com";
 
     fn auth() -> Auth {
+        auth_with(TokenSource::Bearer, SUBJECT)
+    }
+
+    fn auth_with(source: TokenSource, user: &str) -> Auth {
         let jwks = serde_json::from_str(include_str!("../tests/fixtures/jwks.json")).unwrap();
         Auth::with_jwks(
             AuthConfig {
                 issuer: ISSUER.into(),
                 audience: AUDIENCE.into(),
-                allowed_subjects: HashSet::from([SUBJECT.into()]),
+                allowed_users: HashSet::from([user.into()]),
                 resource: AUDIENCE.into(),
+                source,
             },
             jwks,
         )
+    }
+
+    fn app(auth: Auth) -> Router {
+        let auth = Arc::new(auth);
+        Router::new()
+            .route("/", get(|| async { "ok" }))
+            .route_layer(middleware::from_fn_with_state(auth, require_token))
     }
 
     fn token(claims: Value) -> String {
@@ -273,7 +314,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        json!({ "iss": ISSUER, "aud": [AUDIENCE, "https://issuer.example/userinfo"], "sub": SUBJECT, "exp": now + 300 })
+        json!({ "iss": ISSUER, "aud": [AUDIENCE, "https://issuer.example/userinfo"], "sub": SUBJECT, "email": EMAIL, "exp": now + 300 })
     }
 
     fn with(field: &str, value: Value) -> Value {
@@ -310,12 +351,7 @@ mod tests {
 
     #[tokio::test]
     async fn challenges_requests_without_token() {
-        let auth = Arc::new(auth());
-        let app = Router::new()
-            .route("/", get(|| async { "ok" }))
-            .route_layer(middleware::from_fn_with_state(auth.clone(), require_token));
-
-        let response = app
+        let response = app(auth())
             .oneshot(Request::get("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -324,6 +360,43 @@ mod tests {
         assert_eq!(
             response.headers()[header::WWW_AUTHENTICATE],
             "Bearer resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource\""
+        );
+    }
+
+    #[tokio::test]
+    async fn accepts_access_assertion_by_email() {
+        let app = app(auth_with(TokenSource::CloudflareAccess, EMAIL));
+        let request = |header: &str| {
+            Request::get("/")
+                .header(header, token(claims()))
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let response = app
+            .clone()
+            .oneshot(request(ACCESS_ASSERTION_HEADER))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = app.oneshot(request("x-other")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+    }
+
+    #[tokio::test]
+    async fn rejects_access_assertion_for_other_email() {
+        let auth = auth_with(TokenSource::CloudflareAccess, EMAIL);
+        assert!(
+            auth.verify(&token(with("email", json!("other@example.com"))))
+                .await
+                .is_err()
+        );
+        assert!(
+            auth.verify(&token(with("email", Value::Null)))
+                .await
+                .is_err()
         );
     }
 }
